@@ -58,6 +58,9 @@ const {
   class: cls = '',
 } = Astro.props;
 
+// Public Turnstile site key (safe to ship to the browser).
+const TURNSTILE_SITE_KEY = '0x4AAAAAAGbjf99_XkA2JSpQ';
+
 const instanceId = id ?? source;
 const fieldId = `nl-${instanceId}`;
 ---
@@ -118,6 +121,19 @@ const fieldId = `nl-${instanceId}`;
   </form>
 
   {/*
+    Turnstile bot check. interaction-only keeps it invisible unless Cloudflare
+    actually wants a click, so the layout doesn't change for most readers. It
+    sits outside the form so it never squeezes the field and button row; the
+    submit handler reads the token from it.
+  */}
+  <div
+    class="js-turnstile cf-turnstile mt-3"
+    data-sitekey={TURNSTILE_SITE_KEY}
+    data-appearance="interaction-only"
+    data-theme={onDark ? 'dark' : 'light'}
+  ></div>
+
+  {/*
     Always rendered and always the same height, so a message arriving never
     pushes the microcopy down. That space is reserved even while empty — which
     is the whole point, and the reason there is no `empty:` variant here.
@@ -143,6 +159,16 @@ const fieldId = `nl-${instanceId}`;
   // Bind once per page; querySelectorAll covers every signup instance.
   if (!(window as any).__nlBound) {
     (window as any).__nlBound = true;
+
+    // Load Turnstile once per page. On load it renders every .cf-turnstile.
+    if (!document.querySelector('script[data-turnstile]')) {
+      const ts = document.createElement('script');
+      ts.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js';
+      ts.async = true;
+      ts.defer = true;
+      ts.dataset.turnstile = 'true';
+      document.head.append(ts);
+    }
 
     // Written out in full so Tailwind's scanner generates them — these classes
     // are only ever applied from here.
@@ -170,6 +196,14 @@ const fieldId = `nl-${instanceId}`;
       const status = form.parentElement?.querySelector(
         '.js-newsletter-status',
       ) as HTMLElement | null;
+      const widget = form.parentElement?.querySelector('.js-turnstile') as HTMLElement | null;
+      const getToken = () =>
+        (widget?.querySelector('input[name="cf-turnstile-response"]') as HTMLInputElement | null)
+          ?.value ?? '';
+      const resetToken = () => {
+        const ts = (window as any).turnstile;
+        if (ts && widget) ts.reset(widget);
+      };
       const palette = form.dataset.onDark === 'true' ? STATE.dark : STATE.light;
 
       // Messages are kept to a single line at the narrowest place this appears
@@ -208,7 +242,11 @@ const fieldId = `nl-${instanceId}`;
           res = await fetch('/api/subscribe', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email, source: form.dataset.source }),
+            body: JSON.stringify({
+              email,
+              source: form.dataset.source,
+              turnstileToken: getToken(),
+            }),
           });
         } catch {
           // Could not reach the endpoint at all: offline, or blocked. Hand the
@@ -220,6 +258,8 @@ const fieldId = `nl-${instanceId}`;
 
         btn.disabled = false;
         btn.textContent = prev;
+        // Tokens are single-use; get a fresh one for the next attempt.
+        resetToken();
 
         if (res.ok) {
           form.reset();

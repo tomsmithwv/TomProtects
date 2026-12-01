@@ -2,6 +2,8 @@ import type { APIRoute } from 'astro';
 import { validateEmail } from '../../utils/email';
 import { addSubscriberToKit } from '../../utils/kit';
 import { checkRateLimit, getClientIP } from '../../utils/rateLimit';
+import { verifyTurnstile } from '../../utils/turnstile';
+import { checkMx } from '../../utils/mx';
 
 export const prerender = false;
 
@@ -45,12 +47,14 @@ export const POST: APIRoute = async ({ request, locals }) => {
 
   let email: unknown;
   let source: unknown;
+  let token: unknown;
 
   if (isForm) {
     try {
       const form = await request.formData();
       email = form.get('email');
       source = form.get('source');
+      token = form.get('cf-turnstile-response');
     } catch {
       return redirectTo(request, false);
     }
@@ -63,6 +67,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
     }
     email = (body as { email?: unknown } | null)?.email;
     source = (body as { source?: unknown } | null)?.source;
+    token = (body as { turnstileToken?: unknown } | null)?.turnstileToken;
   }
 
   if (!email || typeof email !== 'string') {
@@ -74,10 +79,27 @@ export const POST: APIRoute = async ({ request, locals }) => {
     return fail(validation.error ?? 'Invalid email', 400);
   }
 
+  // Bot check before anything else touches Kit.
+  const env = locals.runtime?.env;
+  const human = await verifyTurnstile(
+    typeof token === 'string' ? token : null,
+    env?.TURNSTILE_SECRET_KEY,
+    getClientIP(request),
+  );
+  if (!human) {
+    return fail('Verification failed. Please refresh the page and try again.', 403);
+  }
+
+  // Reject domains that can't receive mail. A failed lookup ('error') is let
+  // through so a DNS hiccup never costs a real subscriber.
+  if (validation.domain && (await checkMx(validation.domain)) === 'none') {
+    return fail("That email domain can't receive mail. Please check the address.", 400);
+  }
+
   const tag = typeof source === 'string' && ALLOWED_SOURCES.has(source) ? source : 'source-newsletter';
 
   // Best-effort: a Kit failure shouldn't surface a scary error to the user.
-  const apiKey = locals.runtime?.env?.KIT_API_KEY;
+  const apiKey = env?.KIT_API_KEY;
   const result = await addSubscriberToKit(email, [tag], apiKey).catch(() => ({ success: false }));
 
   // The address was accepted either way, so the no-JS path lands on the
